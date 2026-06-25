@@ -1,0 +1,44 @@
+# OS
+.DS_Store
+
+# Config (user-specific, never commit)
+/config.toml
+
+# Generated content (videos, tasks, cache, thumbnails)
+/storage/
+
+# IDE
+/.idea/
+/.vscode
+
+# Python
+__pycache__/
+*.pyc
+venv/
+.venv
+
+# Streamlit
+/**/.streamlit
+
+# Logs
+logs/
+streamlit.log
+
+# Models (downloaded locally, not in repo)
+/models/
+
+# Node (VuePress docs)
+node_modules
+/sites/docs/.vuepress/.temp
+/sites/docs/.vuepress/.cache
+/sites/docs/.vuepress/dist
+
+# Debug / test artifacts
+CLAUDE.md
+debug/
+debug_*.py
+test_*.py
+!test/services/test_*.py
+.codegraph
+/docs/superpowers
+.understand-anything

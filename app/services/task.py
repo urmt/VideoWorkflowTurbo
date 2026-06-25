@@ -1,0 +1,689 @@
+import math
+import os.path
+import re
+from os import path
+
+from loguru import logger
+
+from app.config import config
+from app.models import const
+from app.models.schema import VideoConcatMode, VideoParams
+from app.services import llm, material, subtitle, video, voice, upload_post
+from app.services import state as sm
+from app.services import resume
+from app.utils import file_security, utils
+
+
+def generate_script(task_id, params):
+    logger.info("\n\n## generating video script")
+    video_script = params.video_script.strip()
+    if not video_script:
+        video_script = llm.generate_script(
+            video_subject=params.video_subject,
+            language=params.video_language,
+            paragraph_number=params.paragraph_number,
+            video_script_prompt=params.video_script_prompt,
+            custom_system_prompt=params.custom_system_prompt,
+        )
+    else:
+        logger.debug(f"video script: \n{video_script}")
+
+    if not video_script:
+        sm.state.update_task(task_id, state=const.TASK_STATE_FAILED)
+        logger.error("failed to generate video script.")
+        return None
+
+    return video_script
+
+
+def generate_terms(task_id, params, video_script):
+    logger.info("\n\n## generating video terms")
+    video_terms = params.video_terms
+    if not video_terms:
+        # 开启素材按文案顺序匹配后，关键词本身也必须按脚本叙事顺序生成；
+        # 否则后续即使顺序下载和顺序拼接，也只能复用一组全局主题词，
+        # 无法改善“后面内容的画面提前出现”的问题。
+        video_terms = llm.generate_terms(
+            video_subject=params.video_subject,
+            video_script=video_script,
+            amount=8 if params.match_materials_to_script else 5,
+            match_script_order=params.match_materials_to_script,
+        )
+    else:
+        if isinstance(video_terms, str):
+            video_terms = [term.strip() for term in re.split(r"[,，]", video_terms)]
+        elif isinstance(video_terms, list):
+            video_terms = [term.strip() for term in video_terms]
+        else:
+            raise ValueError("video_terms must be a string or a list of strings.")
+
+        logger.debug(f"video terms: {utils.to_json(video_terms)}")
+
+    if not video_terms:
+        sm.state.update_task(task_id, state=const.TASK_STATE_FAILED)
+        logger.error("failed to generate video terms.")
+        return None
+
+    return video_terms
+
+
+def save_script_data(task_id, video_script, video_terms, params):
+    script_file = path.join(utils.task_dir(task_id), "script.json")
+    script_data = {
+        "script": video_script,
+        "search_terms": video_terms,
+        "params": params,
+    }
+
+    with open(script_file, "w", encoding="utf-8") as f:
+        f.write(utils.to_json(script_data))
+
+
+def resolve_custom_audio_file(task_id: str, custom_audio_file: str | None) -> str:
+    requested_file = (custom_audio_file or "").strip()
+    if not requested_file:
+        return ""
+
+    task_dir = utils.task_dir(task_id)
+    try:
+        return file_security.resolve_path_within_directory(
+            task_dir,
+            requested_file,
+        )
+    except ValueError as exc:
+        task_dir_error = exc
+
+    server_audio_file = path.realpath(
+        requested_file
+        if path.isabs(requested_file)
+        else path.join(utils.root_dir(), requested_file)
+    )
+    if not path.isabs(requested_file):
+        project_root = path.realpath(utils.root_dir())
+        try:
+            if path.commonpath([project_root, server_audio_file]) != project_root:
+                raise ValueError(
+                    "relative custom audio paths must stay within the project directory"
+                )
+        except ValueError as exc:
+            raise ValueError(
+                "custom audio file must be task-local or an existing server-side file"
+            ) from exc
+
+    if not path.isfile(server_audio_file):
+        raise ValueError(
+            "custom audio file does not exist or is not a file"
+        ) from task_dir_error
+
+    return server_audio_file
+
+
+def generate_audio(task_id, params, video_script):
+    '''
+    Generate audio for the video script.
+    If a custom audio file is provided, it will be used directly.
+    There will be no subtitle maker object returned in this case.
+    Otherwise, TTS will be used to generate the audio.
+    Returns:
+        - audio_file: path to the generated or provided audio file
+        - audio_duration: duration of the audio in seconds
+        - sub_maker: subtitle maker object if TTS is used, None otherwise
+    '''
+    logger.info("\n\n## generating audio")
+    # /audio 和 /subtitle 请求模型不包含 custom_audio_file，
+    # 这里统一做兼容读取，避免直调接口时抛属性错误。
+    requested_custom_audio_file = getattr(params, "custom_audio_file", None)
+    try:
+        custom_audio_file = resolve_custom_audio_file(
+            task_id, requested_custom_audio_file
+        )
+    except ValueError as exc:
+        logger.error(
+            "custom audio file is invalid, "
+            f"task_id: {task_id}, path: {requested_custom_audio_file}, error: {str(exc)}"
+        )
+        sm.state.update_task(task_id, state=const.TASK_STATE_FAILED)
+        return None, None, None
+
+    if not custom_audio_file:
+        logger.info("no custom audio file provided, using TTS to generate audio.")
+        audio_file = path.join(utils.task_dir(task_id), "audio.mp3")
+        sub_maker = voice.tts(
+            text=video_script,
+            voice_name=voice.parse_voice_name(params.voice_name),
+            voice_rate=params.voice_rate,
+            voice_file=audio_file,
+        )
+        if sub_maker is None:
+            # TTS wrote audio but SubMaker is empty (no word boundary events).
+            # Fall back: use the audio file directly and let whisper handle subtitles.
+            if path.isfile(audio_file) and os.path.getsize(audio_file) >= 1024:
+                logger.warning(
+                    "TTS produced audio but no word timings — "
+                    "falling back to whisper for subtitles"
+                )
+                audio_duration = math.ceil(
+                    voice.get_audio_duration(audio_file)
+                )
+                sub_maker = voice.create_fallback_submaker(
+                    video_script, audio_duration
+                )
+            else:
+                sm.state.update_task(task_id, state=const.TASK_STATE_FAILED)
+                logger.error(
+                    """failed to generate audio:
+1. check if the language of the voice matches the language of the video script.
+2. check if the network is available. If you are in China, it is recommended to use a VPN and enable the global traffic mode.
+                """.strip()
+                )
+                return None, None, None
+        else:
+            audio_duration = math.ceil(voice.get_audio_duration(sub_maker))
+        if audio_duration == 0:
+            sm.state.update_task(task_id, state=const.TASK_STATE_FAILED)
+            logger.error("failed to get audio duration.")
+            return None, None, None
+        return audio_file, audio_duration, sub_maker
+    else:
+        logger.info(f"using custom audio file: {custom_audio_file}")
+        audio_duration = voice.get_audio_duration(custom_audio_file)
+        if audio_duration == 0:
+            sm.state.update_task(task_id, state=const.TASK_STATE_FAILED)
+            logger.error("failed to get audio duration from custom audio file.")
+            return None, None, None
+        return custom_audio_file, audio_duration, None
+
+def generate_subtitle(task_id, params, video_script, sub_maker, audio_file):
+    '''
+    Generate subtitle for the video script.
+    If subtitle generation is disabled or no subtitle maker is provided, it will return an empty string.
+    Otherwise, it will generate the subtitle using the specified provider.
+    Returns:
+        - subtitle_path: path to the generated subtitle file
+    '''
+    logger.info("\n\n## generating subtitle")
+    if not params.subtitle_enabled:
+        return ""
+
+    subtitle_path = path.join(utils.task_dir(task_id), "subtitle.srt")
+    subtitle_provider = config.app.get("subtitle_provider", "edge").strip().lower()
+    logger.info(f"\n\n## generating subtitle, provider: {subtitle_provider}")
+
+    subtitle_fallback = False
+    if subtitle_provider == "edge" and sub_maker is not None:
+        voice.create_subtitle(
+            text=video_script, sub_maker=sub_maker, subtitle_file=subtitle_path
+        )
+        if not os.path.exists(subtitle_path):
+            subtitle_fallback = True
+            logger.warning("subtitle file not found, fallback to whisper")
+
+    if subtitle_provider == "whisper" or subtitle_fallback or sub_maker is None:
+        subtitle.create(audio_file=audio_file, subtitle_file=subtitle_path)
+        logger.info("\n\n## correcting subtitle")
+        subtitle.correct(subtitle_file=subtitle_path, video_script=video_script)
+
+    subtitle_lines = subtitle.file_to_subtitles(subtitle_path)
+    if not subtitle_lines:
+        logger.warning(f"subtitle file is invalid: {subtitle_path}")
+        return ""
+
+    return subtitle_path
+
+
+def get_video_materials(task_id, params, video_terms, audio_duration):
+    if params.video_source == "local":
+        logger.info("\n\n## preprocess local materials")
+        materials = video.preprocess_video(
+            materials=params.video_materials, clip_duration=params.video_clip_duration
+        )
+        if not materials:
+            sm.state.update_task(task_id, state=const.TASK_STATE_FAILED)
+            logger.error(
+                "no valid materials found, please check the materials and try again."
+            )
+            return None, []
+        return [material_info.url for material_info in materials], []
+    else:
+        logger.info(f"\n\n## downloading videos from {params.video_source}")
+        # 顺序匹配模式只在用户显式开启时生效。这里强制素材下载按关键词顺序
+        # 轮询，避免某个早期关键词下载太多素材，把后续脚本主题挤出最终时间线。
+        downloaded_videos = material.download_videos(
+            task_id=task_id,
+            search_terms=video_terms,
+            source=params.video_source,
+            video_aspect=params.video_aspect,
+            video_concat_mode=(
+                VideoConcatMode.sequential
+                if params.match_materials_to_script
+                else params.video_concat_mode
+            ),
+            audio_duration=audio_duration * params.video_count,
+            max_clip_duration=params.video_clip_duration,
+            match_script_order=params.match_materials_to_script,
+        )
+        if not downloaded_videos:
+            sm.state.update_task(task_id, state=const.TASK_STATE_FAILED)
+            logger.error(
+                "failed to download videos, maybe the network is not available. if you are in China, please use a VPN."
+            )
+            return None, []
+
+        # Build metadata list from search terms for descriptor tracking
+        clip_metadata = []
+        for video_path in downloaded_videos:
+            clip_metadata.append({
+                "file_path": video_path,
+                "search_term": "",  # Will be enriched if needed
+            })
+
+        return downloaded_videos, clip_metadata
+
+
+def generate_final_videos(
+    task_id, params, downloaded_videos, audio_file, subtitle_path,
+    clip_metadata=None,
+):
+    final_video_paths = []
+    combined_video_paths = []
+    # 多视频生成默认会打散素材以增加差异；但"按文案顺序匹配素材"追求的是
+    # 时间线稳定性和可解释性，所以开启后所有输出都使用顺序拼接。
+    if params.match_materials_to_script:
+        video_concat_mode = VideoConcatMode.sequential
+    elif params.video_count == 1:
+        video_concat_mode = params.video_concat_mode
+    else:
+        video_concat_mode = VideoConcatMode.random
+    video_transition_mode = params.video_transition_mode
+
+    _progress = 50
+    for i in range(params.video_count):
+        index = i + 1
+        combined_video_path = path.join(
+            utils.task_dir(task_id), f"combined-{index}.mp4"
+        )
+        logger.info(f"\n\n## combining video: {index} => {combined_video_path}")
+        combined_result = video.combine_videos(
+            combined_video_path=combined_video_path,
+            video_paths=downloaded_videos,
+            audio_file=audio_file,
+            video_aspect=params.video_aspect,
+            video_concat_mode=video_concat_mode,
+            video_transition_mode=video_transition_mode,
+            max_clip_duration=params.video_clip_duration,
+            threads=params.n_threads,
+            clip_metadata=clip_metadata,
+        )
+
+        # Handle new tuple return (combined_path, clip_timeline) or legacy string
+        if isinstance(combined_result, tuple):
+            combined_video_path, clip_timeline = combined_result
+        else:
+            combined_video_path = combined_result
+            clip_timeline = []
+
+        # Save clip descriptors for this combined video
+        if clip_timeline:
+            _save_clip_descriptors(task_id, params, clip_timeline, index)
+
+        _progress += 50 / params.video_count / 2
+        sm.state.update_task(task_id, progress=_progress)
+
+        # --- Review Step ---
+        # Check if review is needed before rendering final video
+        from app.services.clip_review import needs_review, get_review_data, check_review_completed
+        review_needed = needs_review(task_id)
+
+        if review_needed and not check_review_completed(task_id):
+            logger.info("clip review required — saving review state")
+            review_data = get_review_data(task_id)
+            _save_review_state(task_id, review_data)
+            sm.state.update_task(
+                task_id, progress=_progress,
+                review_state="review_available",
+            )
+            # Don't block — continue with default decisions (keep all).
+            # User can review clips in the WebUI and make changes for next run.
+            logger.info("proceeding with default decisions (keep all) — review available in WebUI")
+        elif review_needed:
+            logger.info("review already completed, using saved decisions")
+        else:
+            logger.info("all clips pass quality threshold — skipping review")
+
+        final_video_path = path.join(utils.task_dir(task_id), f"final-{index}.mp4")
+
+        logger.info(f"\n\n## generating video: {index} => {final_video_path}")
+        video.generate_video(
+            video_path=combined_video_path,
+            audio_path=audio_file,
+            subtitle_path=subtitle_path,
+            output_file=final_video_path,
+            params=params,
+        )
+
+        _progress += 50 / params.video_count / 2
+        sm.state.update_task(task_id, progress=_progress)
+
+        final_video_paths.append(final_video_path)
+        combined_video_paths.append(combined_video_path)
+
+    return final_video_paths, combined_video_paths
+
+
+def _save_review_state(task_id, review_data):
+    """Save review state to disk for the Streamlit UI to pick up."""
+    import json
+    review_path = os.path.join(utils.task_dir(task_id), "review_state.json")
+    try:
+        with open(review_path, "w", encoding="utf-8") as f:
+            json.dump(review_data, f, indent=2, ensure_ascii=False)
+        logger.info(f"saved review state: {review_path}")
+    except Exception as e:
+        logger.error(f"failed to save review state: {e}")
+
+
+def _wait_for_review(task_id, timeout=300):
+    """
+    Block until review decisions are provided via review_decisions.json.
+    The Streamlit UI writes this file after the user makes decisions.
+    """
+    import json
+    import time
+
+    decisions_path = os.path.join(utils.task_dir(task_id), "review_decisions.json")
+    start_time = time.time()
+
+    while time.time() - start_time < timeout:
+        if os.path.exists(decisions_path):
+            try:
+                with open(decisions_path, "r", encoding="utf-8") as f:
+                    decisions = json.load(f)
+                # Apply decisions to clip descriptors
+                from app.services.clip_review import apply_review_decisions
+                apply_review_decisions(task_id, decisions.get("decisions", {}))
+                logger.info(f"applied review decisions: {decisions.get('decisions', {})}")
+                return
+            except Exception as e:
+                logger.warning(f"error reading review decisions: {e}")
+        time.sleep(2)
+
+    logger.warning("review timeout — proceeding with default decisions (keep all)")
+
+
+def _save_clip_descriptors(task_id, params, clip_timeline, video_index):
+    """Save clip descriptors after combining, mapping clips to script segments."""
+    from app.services.clip_descriptors import (
+        ClipDescriptor,
+        save_descriptor,
+        save_task_clip_manifest,
+    )
+    from app.services.clip_analyzer import analyze_clip
+
+    # Split script into paragraphs for mapping
+    script_paragraphs = []
+    if params.video_script:
+        # Simple paragraph split by double newline or numbered sections
+        paragraphs = params.video_script.split("\n\n")
+        if len(paragraphs) <= 1:
+            paragraphs = params.video_script.split("\n")
+        script_paragraphs = [p.strip() for p in paragraphs if p.strip()]
+
+    descriptors = []
+    for i, entry in enumerate(clip_timeline):
+        # Map clip to script paragraph based on time position
+        total_duration = clip_timeline[-1]["time_end"] if clip_timeline else 1.0
+        progress = entry["time_start"] / total_duration if total_duration > 0 else 0
+        paragraph_idx = min(
+            int(progress * len(script_paragraphs)),
+            len(script_paragraphs) - 1,
+        ) if script_paragraphs else -1
+
+        script_text = script_paragraphs[paragraph_idx] if paragraph_idx >= 0 else ""
+
+        # Create and analyze descriptor
+        desc = analyze_clip(
+            clip_path=entry["file_path"],
+            video_subject=params.video_subject,
+            search_term=entry.get("search_term", ""),
+            script_text=script_text,
+            skip_existing=True,
+        )
+
+        if desc:
+            desc.script_paragraph = paragraph_idx
+            desc.timeline_start = entry["time_start"]
+            desc.timeline_end = entry["time_end"]
+            save_descriptor(desc)
+            descriptors.append(desc)
+
+    # Save task clip manifest
+    if descriptors:
+        save_task_clip_manifest(
+            task_id,
+            descriptors,
+            script_paragraphs=script_paragraphs,
+        )
+        logger.info(
+            f"saved {len(descriptors)} clip descriptors for task {task_id}"
+        )
+
+
+def start(task_id, params: VideoParams, stop_at: str = "video"):
+    logger.info(f"start task: {task_id}, stop_at: {stop_at}")
+    sm.state.update_task(task_id, state=const.TASK_STATE_PROCESSING, progress=5)
+
+    # --- Resume check ---
+    resume_state = resume.check_resume(task_id, params)
+    resume_from = resume_state["resume_from"] if resume_state else None
+    if resume_from:
+        logger.info(f"resuming from stage: {resume_from}")
+        # Restore saved artifacts from previous run
+        video_script = resume_state.get("video_script", "")
+        video_terms = resume_state.get("video_terms", "")
+        audio_file = resume_state.get("audio_file", "")
+        audio_duration = resume_state.get("audio_duration", 0)
+        subtitle_path = resume_state.get("subtitle_path", "")
+        downloaded_videos = resume_state.get("downloaded_videos", [])
+    else:
+        video_script = ""
+        video_terms = ""
+        audio_file = ""
+        audio_duration = 0
+        subtitle_path = ""
+        downloaded_videos = []
+
+    clip_metadata = []  # Track metadata for descriptor generation
+
+    # 1. Generate script
+    if resume_from and resume_from != "script":
+        logger.info("restoring script from resume state")
+    else:
+        video_script = generate_script(task_id, params)
+        if not video_script or "Error: " in video_script:
+            sm.state.update_task(task_id, state=const.TASK_STATE_FAILED)
+            return
+        resume.mark_complete(task_id, "script", params)
+
+    sm.state.update_task(task_id, state=const.TASK_STATE_PROCESSING, progress=10)
+
+    if stop_at == "script":
+        sm.state.update_task(
+            task_id, state=const.TASK_STATE_COMPLETE, progress=100, script=video_script
+        )
+        return {"script": video_script}
+
+    # 2. Generate terms
+    if resume_from and resume_from not in ("script", "terms"):
+        logger.info("restoring terms from resume state")
+    elif resume_from == "terms" or not resume_from or resume_from == "script":
+        if params.video_source != "local":
+            if resume_from == "terms" and video_terms:
+                logger.info("using saved terms from resume state")
+            else:
+                video_terms = generate_terms(task_id, params, video_script)
+                if not video_terms:
+                    sm.state.update_task(task_id, state=const.TASK_STATE_FAILED)
+                    return
+        save_script_data(task_id, video_script, video_terms, params)
+        resume.mark_complete(task_id, "terms", params)
+
+    if stop_at == "terms":
+        sm.state.update_task(
+            task_id, state=const.TASK_STATE_COMPLETE, progress=100, terms=video_terms
+        )
+        return {"script": video_script, "terms": video_terms}
+
+    sm.state.update_task(task_id, state=const.TASK_STATE_PROCESSING, progress=20)
+
+    # 3. Generate audio
+    if resume_from and resume_from not in ("script", "terms", "audio"):
+        logger.info("restoring audio from resume state")
+    elif not audio_file:
+        audio_file, audio_duration, sub_maker = generate_audio(
+            task_id, params, video_script
+        )
+        if not audio_file:
+            sm.state.update_task(task_id, state=const.TASK_STATE_FAILED)
+            return
+        resume.mark_complete(task_id, "audio", params, audio_duration=audio_duration)
+    else:
+        # Resuming from audio stage - audio exists but sub_maker is gone
+        sub_maker = None
+        logger.info("using saved audio from resume state")
+
+    sm.state.update_task(task_id, state=const.TASK_STATE_PROCESSING, progress=30)
+
+    if stop_at == "audio":
+        sm.state.update_task(
+            task_id,
+            state=const.TASK_STATE_COMPLETE,
+            progress=100,
+            audio_file=audio_file,
+        )
+        return {"audio_file": audio_file, "audio_duration": audio_duration}
+
+    # 4. Generate subtitle
+    if resume_from and resume_from not in ("script", "terms", "audio", "subtitle"):
+        logger.info("restoring subtitle from resume state")
+    elif not subtitle_path:
+        subtitle_path = generate_subtitle(
+            task_id, params, video_script, sub_maker, audio_file
+        )
+        resume.mark_complete(task_id, "subtitle", params, subtitle_path=subtitle_path)
+
+    if stop_at == "subtitle":
+        sm.state.update_task(
+            task_id,
+            state=const.TASK_STATE_COMPLETE,
+            progress=100,
+            subtitle_path=subtitle_path,
+        )
+        return {"subtitle_path": subtitle_path}
+
+    sm.state.update_task(task_id, state=const.TASK_STATE_PROCESSING, progress=40)
+
+    # 5. Get video materials
+    if resume_from and resume_from not in ("script", "terms", "audio", "subtitle", "materials"):
+        logger.info("restoring materials from resume state")
+    elif not downloaded_videos:
+        result = get_video_materials(
+            task_id, params, video_terms, audio_duration
+        )
+        if result is None or result[0] is None:
+            sm.state.update_task(task_id, state=const.TASK_STATE_FAILED)
+            return
+        downloaded_videos, clip_metadata = result
+        resume.mark_complete(task_id, "materials", params, downloaded_videos=downloaded_videos)
+
+    if stop_at == "materials":
+        sm.state.update_task(
+            task_id,
+            state=const.TASK_STATE_COMPLETE,
+            progress=100,
+            materials=downloaded_videos,
+        )
+        return {"materials": downloaded_videos}
+
+    sm.state.update_task(task_id, state=const.TASK_STATE_PROCESSING, progress=50)
+
+    # 仅完整视频生成流程才处理视频拼接模式
+    if type(params.video_concat_mode) is str:
+        params.video_concat_mode = VideoConcatMode(params.video_concat_mode)
+
+    # 6. Generate final videos
+    final_video_paths, combined_video_paths = generate_final_videos(
+        task_id, params, downloaded_videos, audio_file, subtitle_path,
+        clip_metadata=clip_metadata,
+    )
+
+    if not final_video_paths:
+        sm.state.update_task(task_id, state=const.TASK_STATE_FAILED)
+        return
+
+    resume.mark_complete(
+        task_id, "final", params, video_count=params.video_count
+    )
+
+    logger.success(
+        f"task {task_id} finished, generated {len(final_video_paths)} videos."
+    )
+
+    # 7. Cross-post to social platforms (if enabled)
+    cross_post_results = []
+    if upload_post.upload_post_service.is_configured() and upload_post.upload_post_service.auto_upload:
+        platforms = upload_post.upload_post_service.platforms
+        logger.info(f"\n\n## cross-posting videos to {', '.join(platforms)}")
+
+        youtube_extra = None
+        if "youtube" in platforms:
+            metadata = llm.generate_social_metadata(
+                video_subject=params.video_subject,
+                video_script=video_script,
+                language=params.video_language or "",
+                platform="youtube_shorts",
+            )
+            youtube_extra = {
+                "youtube_title": metadata.get("title", params.video_subject),
+                "youtube_description": metadata.get("caption", ""),
+                "tags": metadata.get("hashtags", []),
+                "privacyStatus": upload_post.upload_post_service.youtube_privacy_status,
+                "containsSyntheticMedia": True,
+            }
+
+        for video_path in final_video_paths:
+            result = upload_post.cross_post_video(
+                video_path=video_path,
+                title=params.video_subject or "Check out this video! #shorts #viral",
+                youtube_extra=youtube_extra,
+            )
+            cross_post_results.append(result)
+            if result.get('success'):
+                logger.info(f"Cross-posted: {video_path}")
+            else:
+                logger.warning(f"Failed to cross-post: {video_path} - {result.get('error', 'Unknown error')}")
+
+    kwargs = {
+        "videos": final_video_paths,
+        "combined_videos": combined_video_paths,
+        "script": video_script,
+        "terms": video_terms,
+        "audio_file": audio_file,
+        "audio_duration": audio_duration,
+        "subtitle_path": subtitle_path,
+        "materials": downloaded_videos,
+        "cross_post_results": cross_post_results if cross_post_results else None,
+    }
+    sm.state.update_task(
+        task_id, state=const.TASK_STATE_COMPLETE, progress=100, **kwargs
+    )
+    return kwargs
+
+
+if __name__ == "__main__":
+    task_id = "task_id"
+    params = VideoParams(
+        video_subject="金钱的作用",
+        voice_name="zh-CN-XiaoyiNeural-Female",
+        voice_rate=1.0,
+    )
+    start(task_id, params, stop_at="video")
